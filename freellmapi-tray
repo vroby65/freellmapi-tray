@@ -1,0 +1,156 @@
+#!/usr/bin/python3
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_foreign("cairo")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+
+def read_status(output):
+    state, *health = output.split() or ["exited"]
+    if state != "running":
+        return "Spento", "8794a6", False
+    label, color = {
+        "healthy": ("Operativo", "31b979"),
+        "starting": ("In avvio", "e8a435"),
+        "unhealthy": ("Problemi di salute", "ec6269"),
+    }.get(health[0] if health else "", ("In esecuzione", "e8a435"))
+    return label, color, True
+
+
+def chip_icon(color):
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 16, 16)
+    context = cairo.Context(surface)
+    fill = Gdk.RGBA()
+    fill.parse("#" + color)
+    Gdk.cairo_set_source_rgba(context, fill)
+    # Chip body with clipped corners and two contacts per side.
+    context.move_to(4, 1)
+    for x, y in ((12, 1), (14, 3), (14, 13), (12, 15), (4, 15), (2, 13), (2, 3)):
+        context.line_to(x, y)
+    context.close_path()
+    for y in (5, 9):
+        context.rectangle(0, y, 2, 2)
+        context.rectangle(14, y, 2, 2)
+    context.fill()
+
+    # Draw the F on the pixel grid so it stays crisp at tray size.
+    context.set_source_rgb(16 / 255, 24 / 255, 32 / 255)
+    context.rectangle(5, 4, 6, 2)
+    context.rectangle(5, 6, 2, 6)
+    context.rectangle(7, 7, 3, 2)
+    context.fill()
+    return Gdk.pixbuf_get_from_surface(surface, 0, 0, 16, 16)
+
+
+class Tray:
+    def __init__(self):
+        self.icon = Gtk.StatusIcon(title="FreeLLMAPI", visible=True)
+        self.menu = Gtk.Menu()
+        self.status = Gtk.MenuItem(sensitive=False)
+        self.start = Gtk.MenuItem(label="Avvia")
+        self.stop = Gtk.MenuItem(label="Spegni")
+        self.start.connect("activate", self.change, "restart")
+        self.stop.connect("activate", self.change, "stop")
+        for item in (self.status, Gtk.SeparatorMenuItem(), self.start, self.stop):
+            self.menu.append(item)
+        self.menu.show_all()
+        self.window = Gtk.Window(title="FreeLLMAPI", resizable=False, border_width=16)
+        self.window.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.window.set_position(Gtk.WindowPosition.CENTER)
+        self.window.connect("delete-event", lambda window, _event: window.hide_on_delete())
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.window.add(controls)
+        self.window_status = Gtk.Label()
+        controls.pack_start(self.window_status, False, False, 0)
+        buttons = Gtk.Box(spacing=8)
+        controls.pack_start(buttons, False, False, 0)
+        self.start_button = Gtk.Button(label="Start")
+        self.start_button.connect("clicked", self.change, "start")
+        self.stop_button = Gtk.Button(label="Stop")
+        self.stop_button.connect("clicked", self.change, "stop")
+        dashboard_button = Gtk.Button(label="Dashboard")
+        dashboard_button.connect("clicked", self.open_dashboard)
+        for button in (self.start_button, self.stop_button, dashboard_button):
+            buttons.pack_start(button, True, True, 0)
+        controls.show_all()
+
+        self.icon.connect("activate", lambda _icon: self.window.present())
+        self.icon.connect("popup-menu", self.popup)
+        self.busy = False
+        self.polling = False
+        self.show("Verifica in corso…", "e8a435")
+        self.refresh()
+        GLib.timeout_add_seconds(3, self.refresh)
+
+    def popup(self, icon, button, timestamp):
+        self.menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, timestamp)
+
+    def open_dashboard(self, _button):
+        Gio.Subprocess.new(
+            ["/usr/bin/google-chrome", "--app=http://127.0.0.1:3001/"],
+            Gio.SubprocessFlags.NONE,
+        )
+
+    def show(self, label, color, running=None):
+        self.status.set_label(f"FreeLLMAPI · {label}")
+        self.window_status.set_text(label)
+        self.icon.set_tooltip_text(f"FreeLLMAPI · {label}")
+        self.icon.set_from_pixbuf(chip_icon(color))
+        self.start.set_sensitive(running is False)
+        self.stop.set_sensitive(running is True)
+        self.start_button.set_sensitive(running is False)
+        self.stop_button.set_sensitive(running is True)
+
+    def refresh(self):
+        if self.busy or self.polling:
+            return True
+        self.polling = True
+        process = Gio.Subprocess.new(
+            ["/usr/bin/timeout", "5", "/usr/bin/docker", "compose", "--project-directory",
+             str(Path.home() / "freellmapi"), "ps", "--all", "--format",
+             "{{.State}} {{.Health}}", "freellmapi"],
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
+        )
+        process.communicate_utf8_async(None, None, self.refreshed)
+        return True
+
+    def refreshed(self, process, result):
+        _, output, _ = process.communicate_utf8_finish(result)
+        self.polling = False
+        if self.busy:
+            return
+        if process.get_successful():
+            self.show(*read_status(output))
+        else:
+            self.show("Stato non disponibile", "8794a6")
+
+    def change(self, _item, action):
+        self.busy = True
+        self.show("Arresto…" if action == "stop" else "Avvio…", "e8a435")
+        process = Gio.Subprocess.new(
+            ["/usr/bin/systemctl", "--user", action, "freellmapi.service"],
+            Gio.SubprocessFlags.STDERR_PIPE,
+        )
+        process.communicate_utf8_async(None, None, self.changed)
+
+    def changed(self, process, result):
+        _, _, error = process.communicate_utf8_finish(result)
+        self.busy = False
+        self.refresh()
+        if not process.get_successful():
+            dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                       buttons=Gtk.ButtonsType.CLOSE,
+                                       text="Operazione FreeLLMAPI fallita")
+            dialog.format_secondary_text(error.strip())
+            dialog.connect("response", lambda widget, _response: widget.destroy())
+            dialog.show()
+
+
+if __name__ == "__main__":
+    tray = Tray()
+    Gtk.main()

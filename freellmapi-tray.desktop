@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FreeLLMAPI
+Comment=Mostra lo stato e controlla FreeLLMAPI
+Exec=freellmapi-tray
+Icon=network-transmit-receive
+Terminal=false
+StartupNotify=false

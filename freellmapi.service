@@ -1,0 +1,14 @@
+[Unit]
+Description=FreeLLMAPI container
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/freellmapi
+ExecStart=/usr/bin/docker compose up -d freellmapi
+ExecStop=/usr/bin/docker compose stop freellmapi
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
